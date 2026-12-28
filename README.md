@@ -9,6 +9,14 @@ Modifications made in this fork:
   
 - fixed "no bitmap data" error as per https://github.com/Timothyoverton/NtfsReader and https://github.com/michaelkc/NtfsReader/commit/a66e9992a2a2d71236f551e1176ba16694f8ab5b#diff-a908e1f95ee94ddeaa5e5129e1f21b22960788c8dda68ac6cca43360873bf7e1 - slightly amended with error handling for invalid MFT records
   
+- fixed nodes returned by GetNodes / GetAllNodes / EnumerateNodes / EnumerateAllNodes having the FullName, NodeIndex, dates and streams of a different file
+
+- fixed Size so it is always the size of the file's main data. Alternate data streams (e.g. Zone.Identifier) and directory indexes are no longer reported as the size
+
+- fixed files whose details are spread over several MFT records (e.g. heavily fragmented files) having a size of 0 or not being listed
+
+- fixed hard linked files sometimes combining the name of one link with the folder of another
+
 - added diagnostic logging to assist with diagnosing problems reading from some drives - instructions below to enable this in your own app using this library
 
 

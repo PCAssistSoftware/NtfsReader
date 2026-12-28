@@ -271,6 +271,19 @@ namespace System.IO.Filesystem.Ntfs
 			public UInt32 ParentNodeIndex;
 			public UInt64 Size;
 			public int NameIndex;
+			public byte NameType;
+		}
+
+		/// <summary>
+		/// Attributes which didn't fit in the main MFT record of a file. This is common for heavily
+		/// fragmented files and for files with many hard links.
+		/// </summary>
+		private struct ExtensionRecord
+		{
+			public UInt32 BaseNodeIndex;
+			public UInt16 BaseSequenceNumber;
+			public Node Node;
+			public List<Stream> Streams;
 		}
 
 		/// <summary>
@@ -598,6 +611,7 @@ namespace System.IO.Filesystem.Ntfs
 
 		private const UInt64 VIRTUALFRAGMENT = 18446744073709551615; // _UI64_MAX - 1 */
 		private const UInt32 ROOTDIRECTORY = 5;
+		private const byte DOSNAME = 2;
 		private const uint MIN_BOOT_SECTOR_SIZE = 512;
 		private const uint MAX_SUPPORTED_SECTOR_SIZE = 8192;
 
@@ -1136,8 +1150,8 @@ namespace System.IO.Filesystem.Ntfs
 					throw new Exception("Datarun is longer than buffer, the MFT may be corrupt.");
 			}
 
-			//process negative values
-			if (runOffsetBytes[i - 1] >= 0x80)
+			//process negative values (sparse runs have no offset at all)
+			if (i > 0 && runOffsetBytes[i - 1] >= 0x80)
 				while (i < 8)
 					runOffsetBytes[i++] = 0xFF;
 
@@ -1274,11 +1288,14 @@ namespace System.IO.Filesystem.Ntfs
 							if (attributeFileName->ParentDirectory.InodeNumberHighPart > 0)
 								throw new NotSupportedException("48 bits inode are not supported to reduce memory footprint.");
 
-							//node.ParentNodeIndex = ((UInt64)attributeFileName->ParentDirectory.InodeNumberHighPart << 32) + attributeFileName->ParentDirectory.InodeNumberLowPart;
-							node.ParentNodeIndex = attributeFileName->ParentDirectory.InodeNumberLowPart;
-
-							if (attributeFileName->NameType == 1 || node.NameIndex == 0)
+							//a file has one name per hard link, plus DOS names. Keep the first which isn't a DOS name,
+							//and always take the name and the parent directory from the same one.
+							if (node.NameIndex == 0 || (node.NameType == DOSNAME && attributeFileName->NameType != DOSNAME))
+							{
+								node.ParentNodeIndex = attributeFileName->ParentDirectory.InodeNumberLowPart;
 								node.NameIndex = GetNameIndex(new string(&attributeFileName->Name, 0, attributeFileName->NameLength));
+								node.NameType = attributeFileName->NameType;
+							}
 
 							break;
 
@@ -1298,7 +1315,9 @@ namespace System.IO.Filesystem.Ntfs
 							break;
 
 						case AttributeType.AttributeData:
-							node.Size = residentAttribute->ValueLength;
+							//named data attributes are alternate streams (e.g. Zone.Identifier), not the file's content
+							if (attribute->NameLength == 0)
+								node.Size = residentAttribute->ValueLength;
 							break;
 					}
 				}
@@ -1306,9 +1325,12 @@ namespace System.IO.Filesystem.Ntfs
 				{
 					NonResidentAttribute* nonResidentAttribute = (NonResidentAttribute*)attribute;
 
-					//save the length (number of bytes) of the data.
-					if (attribute->AttributeType == AttributeType.AttributeData && node.Size == 0)
-						node.Size = nonResidentAttribute->DataSize;
+					//the sizes are only valid in the first extent of an attribute
+					UInt64 dataSize = nonResidentAttribute->StartingVcn == 0 ? nonResidentAttribute->DataSize : 0;
+
+					//save the length (number of bytes) of the data, ignoring alternate streams.
+					if (attribute->AttributeType == AttributeType.AttributeData && attribute->NameLength == 0 && dataSize != 0)
+						node.Size = dataSize;
 
 					if (streams != null)
 					{
@@ -1323,11 +1345,11 @@ namespace System.IO.Filesystem.Ntfs
 
 						if (stream == null)
 						{
-							stream = new Stream(streamNameIndex, attribute->AttributeType, nonResidentAttribute->DataSize);
+							stream = new Stream(streamNameIndex, attribute->AttributeType, dataSize);
 							streams.Add(stream);
 						}
 						else if (stream.Size == 0)
-							stream.Size = nonResidentAttribute->DataSize;
+							stream.Size = dataSize;
 
 						//we need the fragment of the MFTNode so retrieve them this time
 						//even if fragments aren't normally read
@@ -1380,9 +1402,6 @@ namespace System.IO.Filesystem.Ntfs
 			//            ProcessAttributeList(node, bufPtr, nonResidentAttribute->DataSize, depth + 1);
 			//    }
 			//}
-
-			if (streams != null && streams.Count > 0)
-				node.Size = streams[0].Size;
 		}
 
 		//private unsafe void ProcessAttributeList(Node mftNode, Node node, byte* ptr, UInt64 bufLength, int depth, InterpretMode interpretMode)
@@ -1559,9 +1578,13 @@ namespace System.IO.Filesystem.Ntfs
 		/// <summary>
 		/// Process an actual MFT record from the buffer
 		/// </summary>
-		private unsafe bool ProcessMftRecord(byte* buffer, UInt64 length, UInt32 nodeIndex, out Node node, List<Stream> streams, bool isMftNode)
+		/// <param name="baseRecord">
+		/// The record these attributes belong to if this is an extension record, otherwise all zero.
+		/// </param>
+		private unsafe bool ProcessMftRecord(byte* buffer, UInt64 length, UInt32 nodeIndex, out Node node, out INodeReference baseRecord, List<Stream> streams, bool isMftNode)
 		{
 			node = new Node();
+			baseRecord = new INodeReference();
 
 			FileRecordHeader* ntfsFileRecordHeader = (FileRecordHeader*)buffer;
 
@@ -1572,11 +1595,10 @@ namespace System.IO.Filesystem.Ntfs
 			if ((ntfsFileRecordHeader->Flags & 1) != 1)
 				return false;
 
-			UInt64 baseInode = ((UInt64)ntfsFileRecordHeader->BaseFileRecord.InodeNumberHighPart << 32) + ntfsFileRecordHeader->BaseFileRecord.InodeNumberLowPart;
+			baseRecord = ntfsFileRecordHeader->BaseFileRecord;
 
-			//This is an inode extension used in an AttributeAttributeList of another inode, don't parse it
-			if (baseInode != 0)
-				return false;
+			if (baseRecord.InodeNumberHighPart > 0)
+				throw new NotSupportedException("48 bits inode are not supported to reduce memory footprint.");
 
 			if (ntfsFileRecordHeader->AttributeOffset >= length)
 				throw new Exception("Error: attributes in Inode %I64u are outside the FILE record, the MFT may be corrupt.");
@@ -1593,6 +1615,50 @@ namespace System.IO.Filesystem.Ntfs
 			ProcessAttributes(ref node, nodeIndex, buffer + ntfsFileRecordHeader->AttributeOffset, length - ntfsFileRecordHeader->AttributeOffset, 65535, 0, streams, isMftNode);
 
 			return true;
+		}
+
+		/// <summary>
+		/// Add the attributes found in an extension record to the file they belong to
+		/// </summary>
+		private void MergeExtensionRecord(ref Node node, ExtensionRecord extension)
+		{
+			Node other = extension.Node;
+
+			if (other.NameIndex != 0 &&
+				(node.NameIndex == 0 || (node.NameType == DOSNAME && other.NameType != DOSNAME)))
+			{
+				node.NameIndex = other.NameIndex;
+				node.NameType = other.NameType;
+				node.ParentNodeIndex = other.ParentNodeIndex;
+			}
+
+			if (other.Size != 0)
+				node.Size = other.Size;
+
+			if (extension.Streams == null || extension.Streams.Count == 0)
+				return;
+
+			List<Stream> streams = new List<Stream>(_streams[extension.BaseNodeIndex]);
+			foreach (Stream part in extension.Streams)
+			{
+				Stream stream = SearchStream(streams, part.Type, part.NameIndex);
+				if (stream == null)
+				{
+					streams.Add(part);
+					continue;
+				}
+
+				if (stream.Size == 0)
+					stream.Size = part.Size;
+
+				stream.Clusters += part.Clusters;
+
+				//the parts of a stream aren't necessarily found in order
+				stream.Fragments.AddRange(part.Fragments);
+				stream.Fragments.Sort((a, b) => a.NextVcn.CompareTo(b.NextVcn));
+			}
+
+			_streams[extension.BaseNodeIndex] = streams.ToArray();
 		}
 
 		/// <summary>
@@ -1633,7 +1699,8 @@ namespace System.IO.Filesystem.Ntfs
 					_standardInformations = new StandardInformation[1]; //allocate some space for $MFT record
 
 				Node mftNode;
-				if (!ProcessMftRecord(buffer, _diskInfo.BytesPerMftRecord, 0, out mftNode, mftStreams, true))
+				INodeReference baseRecord;
+				if (!ProcessMftRecord(buffer, _diskInfo.BytesPerMftRecord, 0, out mftNode, out baseRecord, mftStreams, true))
 					throw new Exception("Can't interpret Mft Record");
 
 				Stream dataStream = SearchStream(mftStreams, AttributeType.AttributeData);
@@ -1653,6 +1720,10 @@ namespace System.IO.Filesystem.Ntfs
 
 				if ((_retrieveMode & RetrieveMode.Streams) == RetrieveMode.Streams)
 					_streams = new Stream[maxInode][];
+
+				//an extension record can be found before its base record, so they are merged at the end
+				List<ExtensionRecord> extensionRecords = new List<ExtensionRecord>();
+				UInt16[] sequenceNumbers = new UInt16[maxInode];
 
 				/* Read and process all the records in the MFT. The records are read into a
 				   buffer and then given one by one to the InterpretMftRecord() subroutine. */
@@ -1680,7 +1751,11 @@ namespace System.IO.Filesystem.Ntfs
 								ref BlockEnd, 
 								ref Vcn, 
 								ref RealVcn))
+						{
+							OnDiagnosticMessage("Warning", "Only {0} of {1} MFT records could be located, some files will be missing",
+								nodeIndex, maxInode);
 							break;
+						}
 
 						totalBytesRead += (BlockEnd - BlockStart) * _diskInfo.BytesPerMftRecord;
 					}
@@ -1702,11 +1777,27 @@ namespace System.IO.Filesystem.Ntfs
 								_diskInfo.BytesPerMftRecord,
 								nodeIndex,
 								out newNode,
+								out baseRecord,
 								streams,
 								false))
 							continue;
 
+						if (baseRecord.InodeNumberLowPart != 0 || baseRecord.SequenceNumber != 0)
+						{
+							extensionRecords.Add(
+								new ExtensionRecord
+								{
+									BaseNodeIndex = baseRecord.InodeNumberLowPart,
+									BaseSequenceNumber = baseRecord.SequenceNumber,
+									Node = newNode,
+									Streams = streams
+								});
+							continue;
+						}
+
 						nodes[nodeIndex] = newNode;
+						sequenceNumbers[nodeIndex] =
+							((FileRecordHeader*)(buffer + (nodeIndex - BlockStart) * _diskInfo.BytesPerMftRecord))->SequenceNumber;
 
 						if (streams != null)
 							_streams[nodeIndex] = streams.ToArray();
@@ -1717,6 +1808,12 @@ namespace System.IO.Filesystem.Ntfs
 						continue;
 					}
 				}
+
+				foreach (ExtensionRecord extension in extensionRecords)
+					//the sequence number differs if the base record was since reused for another file
+					if (extension.BaseNodeIndex < maxInode &&
+						extension.BaseSequenceNumber == sequenceNumbers[extension.BaseNodeIndex])
+						MergeExtensionRecord(ref nodes[extension.BaseNodeIndex], extension);
 
 				stopwatch.Stop();
 

@@ -14,4 +14,7 @@
 	    <PackageRequireLicenseAcceptance>True</PackageRequireLicenseAcceptance>
 	    <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 	</PropertyGroup>
+	<ItemGroup>
+		<InternalsVisibleTo Include="NtfsReaderTests" />
+	</ItemGroup>
 </Project>

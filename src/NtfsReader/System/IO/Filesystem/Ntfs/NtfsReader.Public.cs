@@ -30,7 +30,7 @@
 using System.Collections.Generic;
 using System.Text;
 using System.Diagnostics;
-using System.Linq;
+using Microsoft.Win32.SafeHandles;
 
 namespace System.IO.Filesystem.Ntfs
 {
@@ -87,6 +87,23 @@ namespace System.IO.Filesystem.Ntfs
 
 			OnDiagnosticMessage("Information", "Volume handle opened successfully for {0}", volume);
 
+			ReadVolume();
+		}
+
+		/// <summary>
+		/// Read from an already opened handle. Used by the tests to parse an NTFS image file.
+		/// </summary>
+		internal NtfsReader(SafeFileHandle volumeHandle, DriveInfo driveInfo, RetrieveMode retrieveMode)
+		{
+			_driveInfo = driveInfo;
+			_retrieveMode = retrieveMode;
+			_volumeHandle = volumeHandle;
+
+			ReadVolume();
+		}
+
+		private void ReadVolume()
+		{
 			using (_volumeHandle)
 			{
 				InitializeDiskInfo();
@@ -122,15 +139,20 @@ namespace System.IO.Filesystem.Ntfs
 
 		public IEnumerable<INode> EnumerateNodes(string rootPath)
 		{
-			return _nodes.Where(
-						(n, index) => (n.NameIndex != 0) &&
-						(GetNodeFullNameCore((uint)index).StartsWith(rootPath, StringComparison.InvariantCultureIgnoreCase)))
-					.Select((n, index) => new NodeWrapper(this, (uint)index, n));
+			// The node index must be the position in _nodes (the MFT record number), as the path, dates
+			// and streams are looked up with it. Don't take it from a Select() following a Where(),
+			// that would be the position in the filtered results.
+			for (int i = 0; i < _nodes.Length; ++i)
+				if (_nodes[i].NameIndex != 0 &&
+					GetNodeFullNameCore((uint)i).StartsWith(rootPath, StringComparison.InvariantCultureIgnoreCase))
+					yield return new NodeWrapper(this, (uint)i, _nodes[i]);
 		}
 
 		public IEnumerable<INode> EnumerateAllNodes()
 		{
-			return _nodes.Where(n => n.NameIndex != 0).Select((n, index) => new NodeWrapper(this, (uint)index, n));
+			for (int i = 0; i < _nodes.Length; ++i)
+				if (_nodes[i].NameIndex != 0)
+					yield return new NodeWrapper(this, (uint)i, _nodes[i]);
 		}
 
 		public byte[] GetVolumeBitmap()
