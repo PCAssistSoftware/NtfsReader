@@ -20,11 +20,17 @@ namespace NtfsReaderTests
 
 		private readonly byte[][] _records;
 
-		public NtfsImage(int recordCount = 64)
+		/// <summary>Cut this many bytes off the end of the image, so that reading the MFT fails halfway.</summary>
+		public int MissingBytes { get; set; }
+
+		/// <param name="initializedRecords">Number of MFT records in use, anything after them is old data. Default is all.</param>
+		public NtfsImage(int recordCount = 64, int initializedRecords = 0)
 		{
 			_records = new byte[recordCount][];
-			Add(0, false, FileName("$MFT", Root),
-				NonResident(0x80, "", (ulong)(recordCount * RecordSize), 0, MftCluster, recordCount * RecordSize / ClusterSize));
+			var data = NonResident(0x80, "", (ulong)(recordCount * RecordSize), 0, MftCluster, recordCount * RecordSize / ClusterSize);
+			if (initializedRecords > 0)
+				Put(data, 56, (ulong)(initializedRecords * RecordSize));
+			Add(0, false, FileName("$MFT", Root), data);
 			Add(Root, true, FileName(".", Root));
 		}
 
@@ -77,6 +83,12 @@ namespace NtfsReaderTests
 			_records[index] = b;
 		}
 
+		/// <summary>Make the end of the record's first sector invalid, as after an incomplete write.</summary>
+		public void Damage(uint index)
+		{
+			_records[index][510] ^= 0xFF;
+		}
+
 		public NtfsReader Read(RetrieveMode mode = RetrieveMode.All)
 		{
 			var image = new byte[MftCluster * ClusterSize + _records.Length * RecordSize];
@@ -93,6 +105,7 @@ namespace NtfsReaderTests
 			string path = Path.GetTempFileName();
 			try
 			{
+				Array.Resize(ref image, image.Length - MissingBytes);
 				File.WriteAllBytes(path, image);
 				using (var stream = File.OpenRead(path))
 					return new NtfsReader(stream.SafeFileHandle, new DriveInfo("C:\\"), mode);

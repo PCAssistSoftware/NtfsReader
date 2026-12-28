@@ -815,7 +815,9 @@ namespace System.IO.Filesystem.Ntfs
 
 		#region File Reading Wrappers
 
-		private unsafe void ReadFile(byte* buffer, UInt64 len, UInt64 absolutePosition)
+		/// <param name="len">Number of bytes to read, rounded up to whole sectors</param>
+		/// <param name="needed">Number of bytes which are really needed</param>
+		private unsafe void ReadFile(byte* buffer, UInt64 len, UInt64 absolutePosition, UInt64 needed)
 		{
 			NativeOverlapped overlapped = new NativeOverlapped(absolutePosition);
 
@@ -842,9 +844,9 @@ namespace System.IO.Filesystem.Ntfs
 			{
 				// ALWAYS log warnings regardless of verbose flag
 				OnDiagnosticMessage("Warning", "ReadFile partial read: requested={0}, actual={1}", len, read);
-				// We need at least MIN_BOOT_SECTOR_SIZE bytes for the boot sector to be valid
-				if (read < MIN_BOOT_SECTOR_SIZE)
-					throw new Exception($"Unable to read volume information (requested {len} bytes, got {read})");
+				// The rest of the buffer would still contain older data, which must not be used
+				if (read < needed)
+					throw new Exception($"Unable to read volume information (needed {needed} bytes, got {read})");
 			}
 			
 			// Only log successful reads if verbose diagnostics enabled
@@ -854,14 +856,9 @@ namespace System.IO.Filesystem.Ntfs
 			}
 		}
 
-		private unsafe void ReadFile(byte* buffer, int len, UInt64 absolutePosition)
+		private unsafe void ReadFile(byte* buffer, UInt64 len, UInt64 absolutePosition)
 		{
-			ReadFile(buffer, (UInt64)len, absolutePosition);
-		}
-
-		private unsafe void ReadFile(byte* buffer, UInt32 len, UInt64 absolutePosition)
-		{
-			ReadFile(buffer, (UInt64)len, absolutePosition);
+			ReadFile(buffer, len, absolutePosition, len);
 		}
 
 		#endregion
@@ -965,7 +962,7 @@ namespace System.IO.Filesystem.Ntfs
 			}
 
 			// Read from sector-aligned position
-			ReadFile(buffer, alignedReadSize, alignedPosition);
+			ReadFile(buffer, alignedReadSize, alignedPosition, offsetInSector + (BlockEnd - BlockStart) * _diskInfo.BytesPerMftRecord);
 
 			// If we had to align the position, shift the data to the beginning of the buffer
 			// This ensures the caller sees MFT records starting at buffer[0] as expected
@@ -999,7 +996,7 @@ namespace System.IO.Filesystem.Ntfs
 
 			fixed (byte* ptr = volumeData)
 			{
-				ReadFile(ptr, (int)_physicalSectorSize, 0);
+				ReadFile(ptr, _physicalSectorSize, 0, MIN_BOOT_SECTOR_SIZE);
 
 				BootSector* bootSector = (BootSector*)ptr;
 
@@ -1327,6 +1324,10 @@ namespace System.IO.Filesystem.Ntfs
 
 					//the sizes are only valid in the first extent of an attribute
 					UInt64 dataSize = nonResidentAttribute->StartingVcn == 0 ? nonResidentAttribute->DataSize : 0;
+
+					//anything after the initialized part of the MFT is whatever was on the disk before
+					if (isMftNode && nonResidentAttribute->InitializedSize > 0 && dataSize > nonResidentAttribute->InitializedSize)
+						dataSize = nonResidentAttribute->InitializedSize;
 
 					//save the length (number of bytes) of the data, ignoring alternate streams.
 					if (attribute->AttributeType == AttributeType.AttributeData && attribute->NameLength == 0 && dataSize != 0)
@@ -1735,6 +1736,7 @@ namespace System.IO.Filesystem.Ntfs
 				stopwatch.Start();
 
 				ulong totalBytesRead = 0;
+				uint skippedRecords = 0;
 				int fragmentIndex = 0;
 				int fragmentCount = dataStream.Fragments.Count;
 				for (UInt32 nodeIndex = 1; nodeIndex < maxInode; nodeIndex++)
@@ -1804,10 +1806,14 @@ namespace System.IO.Filesystem.Ntfs
 					}
 					catch (Exception)
 					{
-						// Skip invalid/unused MFT records
+						// Skip invalid MFT records
+						++skippedRecords;
 						continue;
 					}
 				}
+
+				if (skippedRecords > 0)
+					OnDiagnosticMessage("Warning", "{0} MFT record(s) skipped because they are invalid, some files may be missing", skippedRecords);
 
 				foreach (ExtensionRecord extension in extensionRecords)
 					//the sequence number differs if the base record was since reused for another file

@@ -140,6 +140,50 @@ namespace NtfsReaderTests
 		}
 
 		[TestMethod]
+		public void IncompleteRead_FailsInsteadOfLosingFiles()
+		{
+			var image = new NtfsImage { MissingBytes = 16384 };
+			image.Add(60, false, FileName("lost.txt", Root), Resident(Data, "", new byte[10]));
+
+			Assert.ThrowsException<Exception>(() => image.Read());
+		}
+
+		[TestMethod]
+		public void RecordsAfterTheInitializedPartOfTheMft_AreIgnored()
+		{
+			// can be left over from before the drive was formatted
+			var image = new NtfsImage(64, 48);
+			image.Add(30, false, FileName("real.txt", Root), Resident(Data, "", new byte[10]));
+			image.Add(50, false, FileName("ghost.txt", Root), Resident(Data, "", new byte[10]));
+			var names = image.Read().GetNodes("C:\\").Select(n => n.Name).ToArray();
+
+			CollectionAssert.Contains(names, "real.txt");
+			CollectionAssert.DoesNotContain(names, "ghost.txt");
+		}
+
+		[TestMethod]
+		public void DamagedRecords_AreReported()
+		{
+			var image = new NtfsImage();
+			image.Add(30, false, FileName("fine.txt", Root), Resident(Data, "", new byte[10]));
+			image.Add(31, false, FileName("bad.txt", Root), Resident(Data, "", new byte[10]));
+			image.Damage(31);
+
+			var warnings = new System.Collections.Generic.List<string>();
+			EventHandler<NtfsReader.DiagnosticEventArgs> handler = (s, e) => { if (e.Level == "Warning") warnings.Add(e.Message); };
+			NtfsReader.DiagnosticMessage += handler;
+			try
+			{
+				Assert.AreEqual(10ul, Find(image.Read(), "C:\\fine.txt").Size);
+			}
+			finally
+			{
+				NtfsReader.DiagnosticMessage -= handler;
+			}
+			Assert.AreEqual(1, warnings.Count(w => w.StartsWith("1 MFT record")), string.Join("; ", warnings));
+		}
+
+		[TestMethod]
 		public void LongName_IsPreferredToDosName()
 		{
 			var image = new NtfsImage();

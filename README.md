@@ -17,6 +17,10 @@ Modifications made in this fork:
 
 - fixed hard linked files sometimes combining the name of one link with the folder of another
 
+- fixed incomplete disk reads being accepted, which could make files go missing without an error. An exception is thrown instead
+
+- fixed old records after the initialized part of the MFT being listed as files, and a warning is now raised if damaged records are skipped
+
 - added diagnostic logging to assist with diagnosing problems reading from some drives - instructions below to enable this in your own app using this library
 
 
